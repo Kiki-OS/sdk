@@ -140,6 +140,60 @@ struct VersionsResponse {
     versions: Vec<Version>,
 }
 
+// ─── Catalog API ────────────────────────────────────────────────────────────
+//
+// The deployed registry worker (`kiki-beta-registry`) exposes a flat artifact
+// catalog backed by D1 — distinct from the signed-manifest `resolve` surface
+// above. These types and methods mirror that worker's wire contract exactly:
+// list/get responses are Drizzle rows (camelCase keys); the publish request
+// body is snake_case.
+
+/// One artifact row from `GET /v1/artifacts` / `GET /v1/artifacts/:id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactSummary {
+    pub id:           String,
+    pub name:         String,
+    pub version:      String,
+    #[serde(rename = "type")]
+    pub artifact_type: String,
+    pub author_did:   String,
+    pub license:      String,
+    pub source_url:   String,
+    pub ostree_ref:   String,
+    #[serde(default)]
+    pub description:  Option<String>,
+    #[serde(default)]
+    pub icon_url:     Option<String>,
+    /// Publish timestamp — the worker serializes this as an ISO string (Date) or
+    /// epoch-ms number depending on the column mode; kept as raw JSON.
+    #[serde(default)]
+    pub published_at: Option<serde_json::Value>,
+}
+
+/// Request body for `POST /v1/publish` (snake_case, per the worker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishRequest {
+    pub id:          String,
+    pub name:        String,
+    pub version:     String,
+    #[serde(rename = "type")]
+    pub artifact_type: String,
+    pub author_did:  String,
+    pub license:     String,
+    pub source_url:  String,
+    pub ostree_ref:  String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url:    Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogResponse {
+    items: Vec<ArtifactSummary>,
+}
+
 /// Streaming-capable registry client.
 pub struct RegistryClient {
     http:  Client,
@@ -210,6 +264,67 @@ impl RegistryClient {
         let mut versions = body.versions;
         versions.sort_by(|a, b| b.cmp(a));
         Ok(versions)
+    }
+
+    /// List the artifact catalog at `base_url` (e.g.
+    /// `https://registry.kiki-os.com`). Optional `q` (name substring) and
+    /// `type_filter` narrow the results. Maps to `GET /v1/artifacts`.
+    pub async fn list_catalog(
+        &self,
+        base_url: &str,
+        q: Option<&str>,
+        type_filter: Option<&str>,
+    ) -> Result<Vec<ArtifactSummary>, RegistryError> {
+        let mut url = format!("{}/v1/artifacts", base_url.trim_end_matches('/'));
+        let mut qs: Vec<String> = Vec::new();
+        if let Some(q) = q { qs.push(format!("q={}", urlencode(q))); }
+        if let Some(t) = type_filter { qs.push(format!("type={}", urlencode(t))); }
+        if !qs.is_empty() { url.push('?'); url.push_str(&qs.join("&")); }
+
+        let resp = self.http.get(&url).send().await.map_err(RegistryError::Http)?;
+        if !resp.status().is_success() {
+            return Err(RegistryError::Status(resp.status()));
+        }
+        let body: CatalogResponse = resp.json().await.map_err(RegistryError::Http)?;
+        Ok(body.items)
+    }
+
+    /// Fetch a single artifact by its full id. Maps to `GET /v1/artifacts/:id`.
+    pub async fn get_artifact(
+        &self,
+        base_url: &str,
+        id: &str,
+    ) -> Result<ArtifactSummary, RegistryError> {
+        let url = format!("{}/v1/artifacts/{}", base_url.trim_end_matches('/'), urlencode(id));
+        let resp = self.http.get(&url).send().await.map_err(RegistryError::Http)?;
+        match resp.status() {
+            StatusCode::OK => Ok(resp.json().await.map_err(RegistryError::Http)?),
+            StatusCode::NOT_FOUND => Err(RegistryError::NotFound(id.to_string())),
+            s => Err(RegistryError::Status(s)),
+        }
+    }
+
+    /// Publish an artifact to the catalog. Maps to `POST /v1/publish`.
+    /// `bearer` is forwarded as the `Authorization` header (the worker requires
+    /// its presence).
+    pub async fn publish(
+        &self,
+        base_url: &str,
+        bearer: &str,
+        req: &PublishRequest,
+    ) -> Result<String, RegistryError> {
+        let url = format!("{}/v1/publish", base_url.trim_end_matches('/'));
+        let resp = self.http.post(&url)
+            .bearer_auth(bearer)
+            .json(req)
+            .send().await.map_err(RegistryError::Http)?;
+        if !resp.status().is_success() {
+            return Err(RegistryError::Status(resp.status()));
+        }
+        #[derive(Deserialize)]
+        struct PublishResp { id: String }
+        let body: PublishResp = resp.json().await.map_err(RegistryError::Http)?;
+        Ok(body.id)
     }
 
     /// Verify the manifest's ed25519 signature against the trust root.
@@ -289,6 +404,16 @@ impl RegistryClient {
         }
         Ok(written)
     }
+}
+
+/// Percent-encode a query/path component (RFC 3986 unreserved set kept as-is).
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+            _ => format!("%{b:02X}").chars().collect(),
+        })
+        .collect()
 }
 
 /// Serialize a manifest to canonical JSON for signing.
