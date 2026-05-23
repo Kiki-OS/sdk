@@ -1,0 +1,23 @@
+//! The opinionated Kiki developer SDK.
+//!
+//! Provides everything a developer needs to build Kiki-native artifacts without
+//! boilerplate. Re-exports kiki-macros, registry client, schema + manifest types,
+//! and the OAuth2 device flow provisioning helper.
+//!
+//! Usage:
+//!   use kiki::prelude::*;
+
+pub mod device_flow;
+
+pub use kiki_macros::{agent_tools, app, component, durable};
+pub use kiki_registry_client::RegistryClient;
+pub use kiki_schema::{
+    ArtifactManifest, ArtifactKind, CapabilitySet, Schema, SchemaError,
+};
+
+pub mod prelude {
+    pub use crate::{agent_tools, app, component, durable};
+    pub use crate::{ArtifactManifest, ArtifactKind, CapabilitySet, Schema};
+    pub use crate::device_flow::DeviceFlow;
+    pub use kiki_schema::{PermissionSet, SchemaRef};
+}

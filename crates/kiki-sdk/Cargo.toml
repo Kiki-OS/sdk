@@ -1,0 +1,19 @@
+[package]
+name                   = "kiki-sdk"
+description            = "Kiki app SDK: macros, schema, registry client, device flow"
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+rust-version.workspace = true
+
+[dependencies]
+kiki-macros          = { workspace = true }
+kiki-schema          = { workspace = true }
+kiki-registry-client = { workspace = true }
+reqwest              = { workspace = true }
+tokio                = { workspace = true }
+serde                = { workspace = true }
+serde_json           = { workspace = true }
+thiserror            = { workspace = true }
+tracing              = { workspace = true }

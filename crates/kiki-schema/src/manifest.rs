@@ -1,0 +1,260 @@
+//! `kiki.toml` manifest — every Kiki artifact ships one.
+//!
+//! The manifest declares the artifact's identity, required capabilities,
+//! schema dependencies, and entrypoint. The OS validates this at install time
+//! and enforces capability grants at runtime.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Top-level `kiki.toml` manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactManifest {
+    pub artifact:     ArtifactMeta,
+    #[serde(default)]
+    pub capabilities: CapabilitySet,
+    #[serde(default)]
+    pub schemas:      Vec<SchemaRef>,
+    #[serde(default)]
+    pub permissions:  PermissionSet,
+    #[serde(default)]
+    pub env:          BTreeMap<String, String>,
+    /// `ArtifactKind::Model` artifacts MUST set this; other kinds MUST omit it.
+    /// Declares hardware floor + weights location for runtime install gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model:        Option<ModelManifest>,
+    /// Intent schemas this artifact can send/receive. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intents:      Option<IntentManifest>,
+}
+
+impl ArtifactManifest {
+    pub fn from_toml(src: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(src)
+    }
+
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    /// Structural validation. Returns the first invariant violation found.
+    /// Callers MUST run this before trusting a manifest from the registry.
+    pub fn validate(&self) -> Result<(), ManifestValidationError> {
+        match (self.artifact.kind, self.model.is_some()) {
+            (ArtifactKind::Model, false) => {
+                return Err(ManifestValidationError::ModelKindMissingSection);
+            }
+            (kind, true) if kind != ArtifactKind::Model => {
+                return Err(ManifestValidationError::ModelSectionOnNonModelKind(kind));
+            }
+            _ => {}
+        }
+        if let Some(model) = &self.model {
+            if model.requirements.ram_bytes == 0 {
+                return Err(ManifestValidationError::ZeroRequirement("ram_bytes"));
+            }
+            if model.requirements.disk_bytes == 0 {
+                return Err(ManifestValidationError::ZeroRequirement("disk_bytes"));
+            }
+            if model.requirements.gpu_required && model.requirements.vram_bytes == 0 {
+                return Err(ManifestValidationError::GpuRequiredWithoutVram);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestValidationError {
+    #[error("kind = `model` requires a [model] section")]
+    ModelKindMissingSection,
+    #[error("[model] section is only valid when kind = `model`, got `{0:?}`")]
+    ModelSectionOnNonModelKind(ArtifactKind),
+    #[error("model.requirements.{0} must be > 0")]
+    ZeroRequirement(&'static str),
+    #[error("model.requirements.gpu_required implies vram_bytes > 0")]
+    GpuRequiredWithoutVram,
+}
+
+/// Artifact identity + kind metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactMeta {
+    /// Registry URI, e.g. `kiki://registry.kiki-os.com/components/waveform@1.0.0`
+    pub id:          String,
+    pub name:        String,
+    pub version:     String,
+    pub kind:        ArtifactKind,
+    pub description: Option<String>,
+    pub author:      Option<String>,
+    pub license:     Option<String>,
+}
+
+/// The artifact kinds in the Kiki ecosystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    /// UI widget rendered inside the WM surface grid.
+    Component,
+    /// Agent-tool plugin — exposes MCP tools to agentd.
+    Agent,
+    /// Full application with its own top-level surface.
+    App,
+    /// Durable background service (no UI surface).
+    Durable,
+    /// Model weights consumed by local inference providers. Weights blobs are
+    /// distributed via the registry's content-addressed blob store (R2-backed)
+    /// rather than OSTree, because they are monolithic and don't benefit from
+    /// delta updates.
+    Model,
+}
+
+/// Per-model installation manifest. Required when
+/// [`ArtifactMeta::kind`] is [`ArtifactKind::Model`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelManifest {
+    /// Inference runtime this model targets. Currently `llama.cpp` is the only
+    /// supported local runtime; cloud-only models declare `vllm`.
+    pub runtime:      ModelRuntime,
+    /// Quantization scheme of the weights blob, informational.
+    pub quantization: String,
+    /// Model family (e.g. `llama-3`, `qwen-2.5`, `mistral`).
+    pub family:       String,
+    /// Total parameter count, informational.
+    pub parameters:   u64,
+    /// Context window size this build supports.
+    pub context_size: u32,
+    /// Hardware floor — install MUST fail if any field is unmet.
+    pub requirements: ModelRequirements,
+    /// Default sampling params; UIs may surface as preset.
+    #[serde(default)]
+    pub defaults:     ModelDefaults,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRuntime {
+    /// Local llama.cpp runtime via `kiki-provider` (FFI or `llama-server`).
+    LlamaCpp,
+    /// Cloud vLLM endpoint (no local install).
+    Vllm,
+}
+
+/// Hardware requirements expressed as floors. All fields are minimums.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRequirements {
+    /// Minimum RAM in bytes the model needs when loaded fully on CPU.
+    pub ram_bytes:           u64,
+    /// Minimum VRAM in bytes if `gpu_required = true`.
+    #[serde(default)]
+    pub vram_bytes:          u64,
+    /// Disk space the weights blob occupies after extraction.
+    pub disk_bytes:          u64,
+    /// Architectures this build is valid for. Empty = any.
+    #[serde(default)]
+    pub arch:                Vec<ModelArch>,
+    /// If true, the model cannot run CPU-only; install fails without GPU.
+    #[serde(default)]
+    pub gpu_required:        bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelArch {
+    X86_64,
+    Aarch64,
+    Riscv64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelDefaults {
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p:       Option<f32>,
+    #[serde(default)]
+    pub top_k:       Option<u32>,
+    #[serde(default)]
+    pub stop:        Vec<String>,
+}
+
+/// Intent declarations — schema-typed payloads this artifact emits/accepts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IntentManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive: Option<IntentDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send:    Option<IntentDirection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentDirection {
+    /// Schema URIs with `@<version>` (`*` allowed in family or version positions).
+    pub schemas: Vec<String>,
+}
+
+/// Capability declarations — what the artifact needs access to.
+///
+/// Mirrors `kiki_core::CapabilitySet` but lives here so SDK consumers don't
+/// depend on the agent workspace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CapabilitySet {
+    /// Filesystem paths the artifact may read.
+    #[serde(default)]
+    pub fs_read:  Vec<String>,
+    /// Filesystem paths the artifact may write.
+    #[serde(default)]
+    pub fs_write: Vec<String>,
+    /// Outbound network access (`*` for unrestricted, or `"host:port"`).
+    #[serde(default)]
+    pub network:  Vec<String>,
+    /// Shell commands the artifact may execute.
+    #[serde(default)]
+    pub exec:     Vec<String>,
+    /// Whether the artifact may spawn child MCP servers.
+    #[serde(default)]
+    pub mcp_spawn: bool,
+    /// Whether the artifact may access the Wayland display.
+    #[serde(default)]
+    pub display:  bool,
+    /// Whether the artifact may read audio input (microphone).
+    #[serde(default)]
+    pub audio_in: bool,
+    /// Vault paths the artifact may read and/or write.
+    /// Paths are `vault://personal|fleet|share/<scope>/...` with `*` wildcard.
+    #[serde(default)]
+    pub vault:    VaultCapabilities,
+    /// Custom capability tokens (extensible by registry schemas).
+    #[serde(default)]
+    pub custom:   Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultCapabilities {
+    #[serde(default)]
+    pub read:  Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+    #[serde(default)]
+    pub watch: Vec<String>,
+}
+
+/// A reference to a schema from the Kiki registry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaRef {
+    pub id:      String,
+    pub version: String,
+}
+
+/// OS-level permissions (separate from capability sandbox).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionSet {
+    /// May run as a privileged system service.
+    #[serde(default)]
+    pub system_service: bool,
+    /// May access hardware sensors (GPS, accelerometer, etc.).
+    #[serde(default)]
+    pub sensors: bool,
+    /// May pair with BLE/WiFi devices.
+    #[serde(default)]
+    pub pairing: bool,
+}

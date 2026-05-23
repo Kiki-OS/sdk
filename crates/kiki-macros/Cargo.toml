@@ -1,0 +1,16 @@
+[package]
+name                   = "kiki-macros"
+description            = "Proc macros: #[kiki::app], #[kiki::agent_tools], #[kiki::durable], #[kiki::component]"
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+syn         = { workspace = true }
+quote       = { workspace = true }

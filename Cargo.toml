@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kiki-sdk",
+    "crates/kiki-macros",
+    "crates/kiki-registry-client",
+    "crates/kiki-schema",
+]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2021"
+license      = "MIT"
+repository   = "https://github.com/kiki-os/kiki-sdk"
+rust-version = "1.86"
+
+[workspace.dependencies]
+tokio       = { version = "1", features = ["full"] }
+async-trait = "0.1"
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+schemars    = { version = "0.8", features = ["derive"] }
+thiserror   = "1"
+tracing     = "0.1"
+reqwest     = { version = "0.12", features = ["json", "stream"] }
+toml        = "0.8"
+
+# proc macro support
+proc-macro2 = "1"
+syn         = { version = "2", features = ["full"] }
+quote       = "1"
+
+kiki-sdk              = { path = "crates/kiki-sdk" }
+kiki-macros           = { path = "crates/kiki-macros" }
+kiki-registry-client  = { path = "crates/kiki-registry-client" }
+kiki-schema           = { path = "crates/kiki-schema" }

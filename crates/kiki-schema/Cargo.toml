@@ -1,0 +1,15 @@
+[package]
+name                   = "kiki-schema"
+description            = "Shared schema types: ArtifactManifest, capabilities, permissions"
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+rust-version.workspace = true
+
+[dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+schemars   = { workspace = true }
+toml       = "0.8"
+thiserror  = { workspace = true }
