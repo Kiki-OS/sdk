@@ -26,6 +26,30 @@ pub struct ArtifactManifest {
     /// Intent schemas this artifact can send/receive. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intents:      Option<IntentManifest>,
+    /// How agentd launches the artifact process. Absent means an external
+    /// supervisor (systemd) starts it and it connects to the MCP socket itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec:         Option<ExecSpec>,
+    /// Tools the artifact declares it serves. Informational at the manifest
+    /// level — the authoritative tool list is sent in the MCP register handshake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools:        Vec<ToolDecl>,
+}
+
+/// How to launch an artifact's process (the `[exec]` block).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecSpec {
+    /// Binary to run. Relative paths resolve against the artifact directory.
+    pub command: String,
+    #[serde(default)]
+    pub args:    Vec<String>,
+}
+
+/// A tool declaration (`[[tools]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDecl {
+    pub name:        String,
+    pub description: String,
 }
 
 impl ArtifactManifest {

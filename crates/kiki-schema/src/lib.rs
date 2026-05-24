@@ -7,9 +7,9 @@ pub mod schema;
 pub use hw::{HwProfile, RequirementsUnmet};
 
 pub use manifest::{
-    ArtifactKind, ArtifactManifest, ArtifactMeta, CapabilitySet, IntentDirection,
+    ArtifactKind, ArtifactManifest, ArtifactMeta, CapabilitySet, ExecSpec, IntentDirection,
     IntentManifest, ManifestValidationError, ModelArch, ModelDefaults, ModelManifest,
-    ModelRequirements, ModelRuntime, PermissionSet, SchemaRef, VaultCapabilities,
+    ModelRequirements, ModelRuntime, PermissionSet, SchemaRef, ToolDecl, VaultCapabilities,
 };
 pub use schema::Schema;
 

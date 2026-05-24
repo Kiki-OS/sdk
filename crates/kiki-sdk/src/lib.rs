@@ -10,7 +10,7 @@
 pub mod app;
 pub mod device_flow;
 
-pub use app::{McpApp, ToolDef, ToolFuture, AppError};
+pub use app::{AppCtx, AppError, FetchRequest, FetchResponse, McpApp, ToolDef, ToolFuture};
 pub use kiki_macros::{agent_tools, app, component, durable};
 pub use kiki_registry_client::RegistryClient;
 pub use kiki_schema::{
@@ -18,7 +18,7 @@ pub use kiki_schema::{
 };
 
 pub mod prelude {
-    pub use crate::app::{McpApp, ToolDef};
+    pub use crate::app::{AppCtx, FetchRequest, FetchResponse, McpApp, ToolDef};
     pub use crate::{agent_tools, component, durable};
     pub use crate::{ArtifactManifest, ArtifactKind, CapabilitySet, Schema};
     pub use crate::device_flow::DeviceFlow;

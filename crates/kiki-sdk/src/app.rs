@@ -1,36 +1,97 @@
 //! MCP app runtime — the on-device side of a Kiki artifact.
 //!
-//! A Kiki app exposes its functionality as MCP tools. This module is the
-//! runtime an app uses to connect to `agentd`'s MCP host (a Unix domain socket)
-//! and serve those tools. It speaks the exact newline-delimited JSON-RPC 2.0
-//! protocol that `kiki-agent`'s `McpServer` expects:
+//! A Kiki app exposes its functionality as MCP tools and connects to `agentd`'s
+//! MCP host (a Unix domain socket), speaking newline-delimited JSON-RPC 2.0:
 //!
 //! ```text
 //! app → host : {"jsonrpc":"2.0","id":1,"method":"initialize",
 //!               "params":{"artifactId":..,"version":..,"tools":[{name,description,input_schema}]}}
 //! host → app : {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"0.1.0"}}
 //! host → app : {"jsonrpc":"2.0","id":"N","method":"tools/call","params":{"name":..,"arguments":{..}}}
-//! app → host : {"jsonrpc":"2.0","id":"N","result":<value>}        // success
-//!              {"jsonrpc":"2.0","id":"N","error":{"code":-32000,"message":..}} // failure
+//! app → host : {"jsonrpc":"2.0","id":"N","result":<value>}                       // tool result
+//! app → host : {"jsonrpc":"2.0","id":"cM","method":"net.fetch","params":{..}}    // brokered egress
+//! host → app : {"jsonrpc":"2.0","id":"cM","result":{status,headers,body}}        // fetch response
 //! ```
 //!
-//! Apps register tools with [`McpApp::tool`] and run with [`McpApp::serve`].
-//! The `#[kiki::agent_tools]` macro is sugar that generates these registrations
-//! from an `impl` block; this runtime is what it targets.
+//! Apps never open sockets directly — they reach the network through the
+//! brokered `net.fetch` exposed on [`AppCtx`], which agentd routes through its
+//! egress broker (host allowlist + credential injection + audit). Register tools
+//! with [`McpApp::tool`] (no network) or [`McpApp::tool_ctx`] (gets an
+//! [`AppCtx`]), and run with [`McpApp::serve`].
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot};
 
 const PROTOCOL_VERSION: &str = "0.1.0";
+const CHANNEL_CAP: usize = 64;
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
-type Handler = Arc<dyn Fn(Value) -> ToolFuture + Send + Sync>;
+type Handler = Arc<dyn Fn(AppCtx, Value) -> ToolFuture + Send + Sync>;
+
+/// A brokered HTTP request an app issues via [`AppCtx::fetch`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchRequest {
+    pub method:  String,
+    pub url:     String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body:    Option<String>,
+}
+
+impl FetchRequest {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self { method: "GET".into(), url: url.into(), headers: vec![], body: None }
+    }
+}
+
+/// The brokered response handed back to the app.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FetchResponse {
+    pub status:  u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body:    String,
+}
+
+/// Per-call context handed to `tool_ctx` handlers: the app's gateway to brokered
+/// services (today, `net.fetch`). Cheap to clone.
+#[derive(Clone)]
+pub struct AppCtx {
+    out_tx:  mpsc::Sender<Value>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl AppCtx {
+    /// Issue a brokered HTTP request through agentd's egress broker. The host
+    /// authorizes it against this app's egress allowlist and injects any
+    /// configured credentials — the app never handles them.
+    pub async fn fetch(&self, req: FetchRequest) -> Result<FetchResponse, String> {
+        let id = format!("c{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        let params = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "net.fetch", "params": params });
+        self.out_tx.send(msg).await.map_err(|_| "agentd connection closed".to_string())?;
+        let reply = rx.await.map_err(|_| "no response from agentd".to_string())?;
+        if !reply["error"].is_null() {
+            return Err(reply["error"]["message"].as_str().unwrap_or("net.fetch failed").to_string());
+        }
+        serde_json::from_value(reply["result"].clone()).map_err(|e| e.to_string())
+    }
+}
 
 /// One tool the app exposes.
 pub struct ToolDef {
@@ -62,10 +123,10 @@ impl McpApp {
         Self { artifact_id: artifact_id.into(), version: version.into(), tools: Vec::new() }
     }
 
-    /// Register a tool. `handler` receives the call arguments (`arguments` object)
-    /// and returns the result value or an error string.
+    /// Register a tool whose handler needs no network. `handler` receives the
+    /// call arguments and returns the result value or an error string.
     pub fn tool<F, Fut>(
-        mut self,
+        self,
         name:         impl Into<String>,
         description:  impl Into<String>,
         input_schema: Value,
@@ -75,7 +136,23 @@ impl McpApp {
         F:   Fn(Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, String>> + Send + 'static,
     {
-        let h: Handler = Arc::new(move |args| Box::pin(handler(args)));
+        // Adapt to the ctx-taking handler, ignoring the context.
+        self.tool_ctx(name, description, input_schema, move |_ctx, args| handler(args))
+    }
+
+    /// Register a tool whose handler gets an [`AppCtx`] (for brokered `net.fetch`).
+    pub fn tool_ctx<F, Fut>(
+        mut self,
+        name:         impl Into<String>,
+        description:  impl Into<String>,
+        input_schema: Value,
+        handler:      F,
+    ) -> Self
+    where
+        F:   Fn(AppCtx, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        let h: Handler = Arc::new(move |ctx, args| Box::pin(handler(ctx, args)));
         self.tools.push(ToolDef {
             name: name.into(),
             description: description.into(),
@@ -92,10 +169,6 @@ impl McpApp {
             "description":  t.description,
             "input_schema": t.input_schema,
         })).collect())
-    }
-
-    fn find(&self, name: &str) -> Option<&ToolDef> {
-        self.tools.iter().find(|t| t.name == name)
     }
 
     /// Connect to `socket_path` and serve until the host closes the connection.
@@ -132,12 +205,40 @@ impl McpApp {
             )));
         }
 
-        // ── Dispatch loop: handle tools/call requests. ────────────────────────
+        // ── Writer task: owns write_half; serializes all outbound messages
+        // (tool results + app-initiated net.fetch requests). ──────────────────
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(CHANNEL_CAP);
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if send_line(&mut write_half, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let handlers: Arc<HashMap<String, Handler>> = Arc::new(
+            self.tools.into_iter().map(|t| (t.name, t.handler)).collect(),
+        );
+        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::default();
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        // ── Dispatch loop ─────────────────────────────────────────────────────
         while let Some(line) = lines.next_line().await? {
             let msg: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+
+            // A response to an app-initiated request (net.fetch) — no `method`.
+            if msg["method"].is_null() {
+                if let Some(id) = msg["id"].as_str() {
+                    if let Some(tx) = pending.lock().unwrap().remove(id) {
+                        let _ = tx.send(msg);
+                    }
+                }
+                continue;
+            }
+
             if msg["method"].as_str() != Some("tools/call") {
                 continue;
             }
@@ -145,18 +246,30 @@ impl McpApp {
             let name = msg["params"]["name"].as_str().unwrap_or("").to_string();
             let args = msg["params"]["arguments"].clone();
 
-            let response = match self.find(&name) {
-                Some(tool) => match (tool.handler)(args).await {
-                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    Err(e)     => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
-                },
-                None => json!({
+            let Some(handler) = handlers.get(&name).cloned() else {
+                let resp = json!({
                     "jsonrpc": "2.0", "id": id,
                     "error": { "code": -32601, "message": format!("unknown tool: {name}") }
-                }),
+                });
+                let _ = out_tx.send(resp).await;
+                continue;
             };
-            send_line(&mut write_half, &response).await?;
+
+            // Run the handler concurrently so a handler awaiting net.fetch doesn't
+            // block the read loop from delivering that fetch's response.
+            let ctx = AppCtx { out_tx: out_tx.clone(), pending: pending.clone(), next_id: next_id.clone() };
+            let out_tx2 = out_tx.clone();
+            tokio::spawn(async move {
+                let resp = match handler(ctx, args).await {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err(e)     => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
+                };
+                let _ = out_tx2.send(resp).await;
+            });
         }
+
+        drop(out_tx);
+        let _ = writer.await;
         Ok(())
     }
 }
@@ -182,20 +295,16 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
 
-        // App: a single echo tool.
         let app = McpApp::new("io.kiki.test", "1.0.0").tool(
             "echo",
             "Echo the input back",
             json!({ "type": "object", "properties": { "msg": { "type": "string" } } }),
-            |args: Value| async move {
-                Ok(json!({ "echoed": args["msg"] }))
-            },
+            |args: Value| async move { Ok(json!({ "echoed": args["msg"] })) },
         );
 
         let sock_path = sock.to_string_lossy().to_string();
         let app_task = tokio::spawn(async move { app.serve(&sock_path).await });
 
-        // Host side: accept, read initialize, reply, send tools/call, read result.
         let (stream, _) = listener.accept().await.unwrap();
         let (r, mut w) = tokio::io::split(stream);
         let mut lines = BufReader::new(r).lines();
@@ -206,25 +315,75 @@ mod tests {
         assert_eq!(init["params"]["tools"][0]["name"], "echo");
 
         w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"0.1.0\"}}\n").await.unwrap();
-
         w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"hi\"}}}\n").await.unwrap();
 
         let result: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(result["id"], "7");
         assert_eq!(result["result"]["echoed"], "hi");
 
-        // Unknown tool → JSON-RPC error.
         w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"8\",\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}\n").await.unwrap();
         let err: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(err["id"], "8");
         assert_eq!(err["error"]["code"], -32601);
 
-        // Send FIN so the app's read loop sees EOF and serve() returns. A plain
-        // `drop(w)` is NOT enough: tokio::io::split keeps the socket open until
-        // *both* halves drop, and we still hold the read half in `lines`.
         w.shutdown().await.unwrap();
         let served = app_task.await.unwrap();
         assert!(served.is_ok(), "serve() returned error: {served:?}");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A `tool_ctx` handler issues a `net.fetch`; the host replies; the handler
+    /// returns the brokered body. Exercises the outbound-request path.
+    #[tokio::test]
+    async fn tool_ctx_can_net_fetch() {
+        let dir = std::env::temp_dir();
+        let sock = dir.join(format!("kiki-app-netfetch-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let app = McpApp::new("io.kiki.test", "1.0.0").tool_ctx(
+            "grab",
+            "Fetch a URL via the broker",
+            json!({ "type": "object" }),
+            |ctx: AppCtx, _args: Value| async move {
+                let resp = ctx.fetch(FetchRequest::get("https://api.test/v")).await?;
+                Ok(json!({ "status": resp.status, "body": resp.body }))
+            },
+        );
+
+        let sock_path = sock.to_string_lossy().to_string();
+        let app_task = tokio::spawn(async move { app.serve(&sock_path).await });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut lines = BufReader::new(r).lines();
+
+        // initialize
+        let _init = lines.next_line().await.unwrap().unwrap();
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"0.1.0\"}}\n").await.unwrap();
+
+        // Call the tool; the app should emit a net.fetch request.
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"9\",\"method\":\"tools/call\",\"params\":{\"name\":\"grab\",\"arguments\":{}}}\n").await.unwrap();
+
+        // Expect the app's net.fetch request, reply with a result.
+        let fetch_req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(fetch_req["method"], "net.fetch");
+        assert_eq!(fetch_req["params"]["url"], "https://api.test/v");
+        let fetch_id = fetch_req["id"].as_str().unwrap();
+        let reply = json!({
+            "jsonrpc": "2.0", "id": fetch_id,
+            "result": { "status": 200, "headers": [], "body": "pong" }
+        });
+        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+
+        // Now the tool result should arrive.
+        let tool_result: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(tool_result["id"], "9");
+        assert_eq!(tool_result["result"]["status"], 200);
+        assert_eq!(tool_result["result"]["body"], "pong");
+
+        w.shutdown().await.unwrap();
+        let _ = app_task.await.unwrap();
         let _ = std::fs::remove_file(&sock);
     }
 }
