@@ -130,9 +130,69 @@ impl TrustRoot {
         self
     }
 
+    /// Insert a key from its hex-encoded 32-byte ed25519 public key.
+    pub fn insert_hex(
+        &mut self,
+        key_id: impl Into<String>,
+        public_key_hex: &str,
+    ) -> Result<&mut Self, RegistryError> {
+        let key = decode_verifying_key(public_key_hex)?;
+        self.keys.insert(key_id.into(), key);
+        Ok(self)
+    }
+
     pub fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
         self.keys.get(key_id)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Load a trust root from a directory of `*.ed25519` files. Each file's stem
+    /// is the key id and its contents are the hex-encoded 32-byte public key.
+    /// This is the OS root-of-trust (`/etc/kiki/trust`), baked into the image.
+    /// A missing directory yields an empty trust root (not an error).
+    pub fn from_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, RegistryError> {
+        let mut trust = Self::new();
+        let entries = match std::fs::read_dir(dir.as_ref()) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(trust),
+            Err(e) => return Err(RegistryError::Io(e)),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ed25519") {
+                continue;
+            }
+            let Some(key_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let hex_str = std::fs::read_to_string(&path)?;
+            trust.insert(key_id.to_string(), decode_verifying_key(hex_str.trim())?);
+        }
+        Ok(trust)
+    }
+}
+
+/// Decode a hex-encoded 32-byte ed25519 public key into a [`VerifyingKey`].
+fn decode_verifying_key(hex_str: &str) -> Result<VerifyingKey, RegistryError> {
+    let bytes = hex::decode(hex_str).map_err(|e| RegistryError::BadSignature(e.to_string()))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| RegistryError::BadSignature("public key must be 32 bytes".into()))?;
+    VerifyingKey::from_bytes(&arr).map_err(|e| RegistryError::BadSignature(e.to_string()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TrustResponse {
+    keys: Vec<TrustKey>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TrustKey {
+    key_id:         String,
+    public_key_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,15 +231,20 @@ pub struct ArtifactSummary {
     pub published_at: Option<serde_json::Value>,
 }
 
-/// Request body for `POST /v1/publish` (snake_case, per the worker).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Request body for the URL-only `POST /v1/publish` path (snake_case, per the
+/// worker). Mirrors the worker's `ManifestBody` JSON contract.
+///
+/// Two fields the worker owns are deliberately absent: the artifact **id** is
+/// derived server-side as `<org-slug>/<name>@<version>`, and the **author** is
+/// the publisher's cloud org (resolved from the authenticating token) — a client
+/// cannot assert either. The content-addressed bundle path (multipart upload of
+/// a signed `.kiki`) is CLI-only and not modeled here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PublishRequest {
-    pub id:          String,
     pub name:        String,
     pub version:     String,
     #[serde(rename = "type")]
     pub artifact_type: String,
-    pub author_did:  String,
     pub license:     String,
     pub source_url:  String,
     pub ostree_ref:  String,
@@ -187,6 +252,23 @@ pub struct PublishRequest {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_url:    Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tagline:     Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url:  Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category:    Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub screenshots_desktop: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub screenshots_mobile: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants:    Vec<String>,
+    /// Type-specific structured data (provider/model/theme spec); stored verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec:        Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,16 +297,17 @@ impl RegistryClient {
     /// The returned manifest's signature has been verified against the trust
     /// root; callers may pass it to install logic directly.
     pub async fn resolve(&self, uri: &ArtifactUri) -> Result<ResolvedArtifact, RegistryError> {
-        let endpoint = match &uri.version {
-            VersionSpec::Exact(v) => format!(
-                "https://{}/v1/artifacts/{}@{}",
-                uri.registry, uri.path, v
-            ),
-            VersionSpec::Latest => format!(
-                "https://{}/v1/artifacts/{}@latest",
-                uri.registry, uri.path
-            ),
+        // The artifact id (`<ns>/<name>@<version>`) is a single URL-encoded path
+        // segment, mirroring the registry worker's `:id` route param.
+        let id = match &uri.version {
+            VersionSpec::Exact(v) => format!("{}@{}", uri.path, v),
+            VersionSpec::Latest => format!("{}@latest", uri.path),
         };
+        let endpoint = format!(
+            "https://{}/v1/artifacts/{}/resolve",
+            uri.registry,
+            urlencode(&id)
+        );
         let resp = self
             .http
             .get(&endpoint)
@@ -247,7 +330,8 @@ impl RegistryClient {
         registry: &str,
         path: &str,
     ) -> Result<Vec<Version>, RegistryError> {
-        let endpoint = format!("https://{registry}/v1/artifacts/{path}/versions");
+        let endpoint =
+            format!("https://{registry}/v1/artifacts/{}/versions", urlencode(path));
         let resp = self
             .http
             .get(&endpoint)
@@ -305,8 +389,10 @@ impl RegistryClient {
     }
 
     /// Publish an artifact to the catalog. Maps to `POST /v1/publish`.
-    /// `bearer` is forwarded as the `Authorization` header (the worker requires
-    /// its presence).
+    ///
+    /// `bearer` must be a `kiki` CLI token (the worker hashes it and resolves the
+    /// publishing org); device/session tokens are rejected. Returns the
+    /// server-derived artifact id (`<org-slug>/<name>@<version>`).
     pub async fn publish(
         &self,
         base_url: &str,
@@ -327,21 +413,79 @@ impl RegistryClient {
         Ok(body.id)
     }
 
-    /// Verify the manifest's ed25519 signature against the trust root.
-    /// Called automatically by [`resolve`]; exposed for callers that received
-    /// a [`ResolvedArtifact`] out-of-band (e.g. via fleet sync).
+    /// Verify the artifact's ed25519 signature against the trust root.
+    ///
+    /// The signature covers the canonical envelope
+    /// `{content_addr, dependencies, manifest}` — binding the manifest's declared
+    /// capabilities to the exact bundle bytes, so neither the manifest nor the
+    /// content address can be altered by an untrusted mirror without detection.
+    /// Called automatically by [`resolve`]; exposed for callers that received a
+    /// [`ResolvedArtifact`] out-of-band (e.g. via fleet sync).
     pub fn verify_manifest(&self, resolved: &ResolvedArtifact) -> Result<(), RegistryError> {
         let key = self
             .trust
             .get(&resolved.signing_key_id)
             .ok_or_else(|| RegistryError::UntrustedKey(resolved.signing_key_id.clone()))?;
-        let canonical = canonical_json(&resolved.manifest)?;
+        let canonical = canonical_envelope(resolved)?;
         let sig_bytes = hex::decode(&resolved.signature_hex)
             .map_err(|e| RegistryError::BadSignature(e.to_string()))?;
         let sig = Signature::from_slice(&sig_bytes)
             .map_err(|e| RegistryError::BadSignature(e.to_string()))?;
         key.verify(&canonical, &sig)
             .map_err(|e| RegistryError::BadSignature(e.to_string()))
+    }
+
+    /// Report an install of `id` on `node_id` to the registry. Maps to
+    /// `POST /v1/artifacts/:id/install`. `bearer` is forwarded as `Authorization`.
+    pub async fn report_install(
+        &self,
+        base_url: &str,
+        bearer: &str,
+        id: &str,
+        node_id: &str,
+    ) -> Result<(), RegistryError> {
+        let url = format!(
+            "{}/v1/artifacts/{}/install",
+            base_url.trim_end_matches('/'),
+            urlencode(id)
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(bearer)
+            .json(&serde_json::json!({ "node_id": node_id }))
+            .send()
+            .await
+            .map_err(RegistryError::Http)?;
+        match resp.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => Err(RegistryError::NotFound(id.to_string())),
+            s => Err(RegistryError::Status(s)),
+        }
+    }
+
+    /// Fetch the registry's advertised trust root (`GET /v1/trust`).
+    ///
+    /// NOTE: fetching keys over the wire is trust-on-first-use and only as strong
+    /// as TLS. Production devices should bake the registry key at
+    /// `/etc/kiki/trust` ([`TrustRoot::from_dir`]); use this for dev/bootstrap.
+    pub async fn fetch_trust(base_url: &str) -> Result<TrustRoot, RegistryError> {
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(DEFAULT_TIMEOUT)
+            .build()
+            .map_err(RegistryError::Http)?;
+        let url = format!("{}/v1/trust", base_url.trim_end_matches('/'));
+        let resp = http.get(&url).send().await.map_err(RegistryError::Http)?;
+        if !resp.status().is_success() {
+            return Err(RegistryError::Status(resp.status()));
+        }
+        let body: TrustResponse = resp.json().await.map_err(RegistryError::Http)?;
+        let mut trust = TrustRoot::new();
+        for k in body.keys {
+            trust.insert(k.key_id, decode_verifying_key(&k.public_key_hex)?);
+        }
+        Ok(trust)
     }
 
     /// Download the artifact's primary blob to `dest`, verifying that its
@@ -420,8 +564,14 @@ fn urlencode(s: &str) -> String {
 ///
 /// Canonical form: serde_json::to_vec on a sorted-map representation. Both the
 /// registry signer and clients must agree on this exact encoding.
-fn canonical_json(manifest: &ArtifactManifest) -> Result<Vec<u8>, RegistryError> {
-    let value: serde_json::Value = serde_json::to_value(manifest).map_err(RegistryError::Json)?;
+/// Canonical JSON of the signed envelope `{content_addr, dependencies, manifest}`.
+/// Must match the registry signer (`workers/registry/src/sign.ts`) byte-for-byte.
+fn canonical_envelope(resolved: &ResolvedArtifact) -> Result<Vec<u8>, RegistryError> {
+    let value = serde_json::json!({
+        "content_addr": resolved.content_addr,
+        "dependencies": resolved.dependencies,
+        "manifest":     resolved.manifest,
+    });
     let mut out = Vec::with_capacity(256);
     write_canonical(&value, &mut out).map_err(RegistryError::Io)?;
     Ok(out)
@@ -538,23 +688,23 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_is_sorted() {
-        let manifest_toml = r#"
-            [artifact]
-            id = "kiki://r/x@1.0.0"
-            name = "x"
-            version = "1.0.0"
-            kind = "app"
-
-            [capabilities]
-            network = ["api.example.com:443"]
-        "#;
-        let m = ArtifactManifest::from_toml(manifest_toml).unwrap();
-        let bytes = canonical_json(&m).unwrap();
-        let s = std::str::from_utf8(&bytes).unwrap();
-        // `artifact` key should appear before `capabilities` (alphabetical).
-        let i_a = s.find("\"artifact\"").unwrap();
-        let i_c = s.find("\"capabilities\"").unwrap();
-        assert!(i_a < i_c, "expected sorted keys, got: {s}");
+    fn canonical_writer_sorts_keys() {
+        let value = serde_json::json!({
+            "content_addr": "abc",
+            "manifest": { "artifact": 1, "capabilities": 2 },
+            "dependencies": [],
+        });
+        let mut out = Vec::new();
+        write_canonical(&value, &mut out).unwrap();
+        let s = std::str::from_utf8(&out).unwrap();
+        // Top-level keys sorted: content_addr < dependencies < manifest.
+        let i_ca = s.find("\"content_addr\"").unwrap();
+        let i_dep = s.find("\"dependencies\"").unwrap();
+        let i_man = s.find("\"manifest\"").unwrap();
+        assert!(i_ca < i_dep && i_dep < i_man, "expected sorted keys, got: {s}");
+        // Nested keys sorted: artifact < capabilities.
+        let i_art = s.find("\"artifact\"").unwrap();
+        let i_cap = s.find("\"capabilities\"").unwrap();
+        assert!(i_art < i_cap, "expected sorted nested keys, got: {s}");
     }
 }

@@ -1,0 +1,43 @@
+{
+  "signing_key_id": "kiki-test-key",
+  "public_key_hex": "df303243ba013d7a689ab5756a23251a6cae2013d35fabfe951512ca67a1d620",
+  "signature_hex": "bbb2a3bd745d66ff88af2239ff6f4e1435acfad3bf7cc4a3f8c7136f90b450281b7d555ced6f43ed0fe4549c450d4fc4ffe9aa1242d342ef45a9ba10c645a800",
+  "content_addr": "1111111111111111111111111111111111111111111111111111111111111111",
+  "dependencies": [],
+  "manifest": {
+    "artifact": {
+      "id": "kiki://registry.test/apps/weather@1.2.0",
+      "name": "weather",
+      "version": "1.2.0",
+      "kind": "app",
+      "description": null,
+      "author": null,
+      "license": "MIT"
+    },
+    "capabilities": {
+      "fs_read": [],
+      "fs_write": [],
+      "network": [
+        "api.weather.test:443"
+      ],
+      "exec": [],
+      "mcp_spawn": false,
+      "display": false,
+      "audio_in": false,
+      "vault": {
+        "read": [],
+        "write": [],
+        "watch": []
+      },
+      "custom": []
+    },
+    "schemas": [],
+    "permissions": {
+      "system_service": false,
+      "sensors": false,
+      "pairing": false
+    },
+    "env": {}
+  },
+  "canonical": "{\"content_addr\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"dependencies\":[],\"manifest\":{\"artifact\":{\"author\":null,\"description\":null,\"id\":\"kiki://registry.test/apps/weather@1.2.0\",\"kind\":\"app\",\"license\":\"MIT\",\"name\":\"weather\",\"version\":\"1.2.0\"},\"capabilities\":{\"audio_in\":false,\"custom\":[],\"display\":false,\"exec\":[],\"fs_read\":[],\"fs_write\":[],\"mcp_spawn\":false,\"network\":[\"api.weather.test:443\"],\"vault\":{\"read\":[],\"watch\":[],\"write\":[]}},\"env\":{},\"permissions\":{\"pairing\":false,\"sensors\":false,\"system_service\":false},\"schemas\":[]}}"
+}
