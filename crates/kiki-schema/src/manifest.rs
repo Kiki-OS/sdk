@@ -34,6 +34,58 @@ pub struct ArtifactManifest {
     /// level — the authoritative tool list is sent in the MCP register handshake.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools:        Vec<ToolDecl>,
+    /// State persistence tier (`[state]`). Mirrors the `Persistence` ladder used
+    /// at runtime; absent means ephemeral. Modeled here so it survives
+    /// parse → sign → serialize instead of being silently dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state:        Option<StateSpec>,
+    /// L2 install profile (`[profile]`): which surface the app presents and
+    /// which device groups preinstall it. See spec/APPS.md §2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile:      Option<ProfileSpec>,
+    /// L2 secret requirements (`[secrets]`): credential keys the egress broker
+    /// provisions for the app. Bound into the signed manifest (was dropped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets:      Option<SecretsSpec>,
+}
+
+/// State persistence tier — the `[state]` block. Mirrors `@kiki/types`
+/// `Persistence` and kiki-core's runtime ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Persistence {
+    /// Wiped on process exit.
+    Ephemeral,
+    /// Survives within a session.
+    Session,
+    /// Persisted across reboots.
+    Durable,
+    /// Never garbage-collected.
+    Eternal,
+}
+
+/// The `[state]` block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateSpec {
+    pub persistence: Persistence,
+}
+
+/// The `[profile]` block (L2 install profile).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSpec {
+    /// "desktop" (own surface) or "headless" (tool/service, no surface).
+    pub surface:    String,
+    /// Device groups that preinstall this app (e.g. ["desktop"]).
+    #[serde(default)]
+    pub preinstall: Vec<String>,
+}
+
+/// The `[secrets]` block (L2 credential requirements).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretsSpec {
+    /// Vault credential keys the app needs (provisioned by the egress broker).
+    #[serde(default)]
+    pub requires: Vec<String>,
 }
 
 /// How to launch an artifact's process (the `[exec]` block).
@@ -59,6 +111,23 @@ impl ArtifactManifest {
 
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
+    }
+
+    /// Derive the storefront artifact type from the signed manifest's `kind`
+    /// (coarse) plus the L2 `[profile].surface`. Lets the registry bind the
+    /// storefront category to the signed manifest instead of trusting a
+    /// separately-asserted `type`. Mirrors `@kiki/types` `storeTypeForKind`.
+    pub fn store_type(&self) -> &'static str {
+        match self.artifact.kind {
+            ArtifactKind::Model => "model",
+            ArtifactKind::Component => "component",
+            ArtifactKind::Agent => "agent",
+            ArtifactKind::Durable => "system-service",
+            ArtifactKind::App => match self.profile.as_ref().map(|p| p.surface.as_str()) {
+                Some("headless") => "headless-app",
+                _ => "desktop-app",
+            },
+        }
     }
 
     /// Structural validation. Returns the first invariant violation found.
@@ -117,7 +186,7 @@ pub struct ArtifactMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
-    /// UI widget rendered inside the WM surface grid.
+    /// UI widget rendered inside the DE surface grid.
     Component,
     /// Agent-tool plugin — exposes MCP tools to agentd.
     Agent,

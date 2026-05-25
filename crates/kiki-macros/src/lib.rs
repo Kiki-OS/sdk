@@ -37,7 +37,7 @@ pub fn durable(_attr: TokenStream, item: TokenStream) -> TokenStream {
     item // TODO: wrap with step checkpointing
 }
 
-/// Marks a struct as a native UI component for the WM registry.
+/// Marks a struct as a native UI component for the DE registry.
 /// Published to the component registry; deduplicated across all apps by the OS.
 #[proc_macro_attribute]
 pub fn component(_attr: TokenStream, item: TokenStream) -> TokenStream {

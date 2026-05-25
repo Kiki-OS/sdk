@@ -93,11 +93,26 @@ impl AppCtx {
     }
 }
 
-/// One tool the app exposes.
+/// Whether a registered capability mutates/performs work or is a read-only view
+/// of the app's state. The agent-first perception model: a `View` is how an app
+/// exposes its structured STATE (view-model) to the agent — the agent reads it to
+/// perceive the app's internals, distinct from `Action`s that change things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    /// Mutates state or performs work (the default).
+    #[default]
+    Action,
+    /// Read-only view of the app's current structured state.
+    View,
+}
+
+/// One tool (or view) the app exposes.
 pub struct ToolDef {
     pub name:         String,
     pub description:  String,
     pub input_schema: Value,
+    pub kind:         ToolKind,
     handler:          Handler,
 }
 
@@ -142,7 +157,40 @@ impl McpApp {
 
     /// Register a tool whose handler gets an [`AppCtx`] (for brokered `net.fetch`).
     pub fn tool_ctx<F, Fut>(
+        self,
+        name:         impl Into<String>,
+        description:  impl Into<String>,
+        input_schema: Value,
+        handler:      F,
+    ) -> Self
+    where
+        F:   Fn(AppCtx, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.register(ToolKind::Action, name, description, input_schema, handler)
+    }
+
+    /// Register a read-only **view** of the app's structured state — the
+    /// agent-first perception channel. The agent calls it (like a tool) to read
+    /// the app's current state/view-model as data, without mutating anything.
+    /// `state_schema` describes the shape of the returned state.
+    pub fn view<F, Fut>(
+        self,
+        name:         impl Into<String>,
+        description:  impl Into<String>,
+        state_schema: Value,
+        handler:      F,
+    ) -> Self
+    where
+        F:   Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.register(ToolKind::View, name, description, state_schema, move |_ctx, args| handler(args))
+    }
+
+    fn register<F, Fut>(
         mut self,
+        kind:         ToolKind,
         name:         impl Into<String>,
         description:  impl Into<String>,
         input_schema: Value,
@@ -157,6 +205,7 @@ impl McpApp {
             name: name.into(),
             description: description.into(),
             input_schema,
+            kind,
             handler: h,
         });
         self
@@ -168,6 +217,7 @@ impl McpApp {
             "name":         t.name,
             "description":  t.description,
             "input_schema": t.input_schema,
+            "kind":         t.kind,
         })).collect())
     }
 
@@ -329,6 +379,60 @@ mod tests {
         w.shutdown().await.unwrap();
         let served = app_task.await.unwrap();
         assert!(served.is_ok(), "serve() returned error: {served:?}");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A `view` is advertised with `kind:"view"` in the handshake and, when
+    /// called, returns the app's current structured state (the agent-first
+    /// perception channel). An `action` tool defaults to `kind:"action"`.
+    #[tokio::test]
+    async fn view_exposes_structured_state() {
+        let dir = std::env::temp_dir();
+        let sock = dir.join(format!("kiki-app-view-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let app = McpApp::new("io.kiki.notes", "1.0.0")
+            .tool(
+                "notes.add",
+                "Add a note",
+                json!({ "type": "object", "properties": { "text": { "type": "string" } } }),
+                |_args: Value| async move { Ok(json!({ "ok": true })) },
+            )
+            .view(
+                "notes.state",
+                "The current notes view-model",
+                json!({ "type": "object", "properties": { "notes": { "type": "array" } } }),
+                |_args: Value| async move {
+                    Ok(json!({ "notes": ["buy milk", "ship F3"], "selected": 1 }))
+                },
+            );
+
+        let sock_path = sock.to_string_lossy().to_string();
+        let app_task = tokio::spawn(async move { app.serve(&sock_path).await });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut lines = BufReader::new(r).lines();
+
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let tools = init["params"]["tools"].as_array().unwrap();
+        let action = tools.iter().find(|t| t["name"] == "notes.add").unwrap();
+        let view = tools.iter().find(|t| t["name"] == "notes.state").unwrap();
+        assert_eq!(action["kind"], "action", "tools default to action");
+        assert_eq!(view["kind"], "view", "views are tagged kind=view");
+
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"0.1.0\"}}\n").await.unwrap();
+        // The agent reads the app's state by calling the view like any tool.
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"5\",\"method\":\"tools/call\",\"params\":{\"name\":\"notes.state\",\"arguments\":{}}}\n").await.unwrap();
+
+        let result: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(result["id"], "5");
+        assert_eq!(result["result"]["selected"], 1);
+        assert_eq!(result["result"]["notes"][1], "ship F3");
+
+        w.shutdown().await.unwrap();
+        assert!(app_task.await.unwrap().is_ok());
         let _ = std::fs::remove_file(&sock);
     }
 
